@@ -127,7 +127,7 @@ def verify_fmv_slot(us_data: bytes, out_data: bytes) -> None:
 
 def verify_output(out_img: DiscImage, us: Archive, jp: Archive, plan, new: dict[int, bytes],
                   log=print, subtitle_slots: dict | None = None, fit: frozenset = FIT_CLIPS,
-                  code_patches: tuple = SLOT_PATCHES) -> dict:
+                  code_patches: tuple = SLOT_PATCHES, extra_checks: dict | None = None) -> dict:
     """Independent checks on the written image. Raises BuildError on failure."""
     from .disc.__main__ import verify_image
 
@@ -144,14 +144,19 @@ def verify_output(out_img: DiscImage, us: Archive, jp: Archive, plan, new: dict[
         if arc[slot].rstrip(b"\0") != expect.rstrip(b"\0"):
             raise BuildError(f"slot {slot}: content mismatch")
     log("verify: replacements and invariants")
+    # each battle subtitle check verifies its own change (records; a pack copy's trimmed clip) and returns the
+    # slot without it, which the checks below then see
+    view = {slot: check(arc[slot]) for slot, check in (extra_checks or {}).items()}
     for r in plan.replacements:
-        refs = [x for x in find_sounds(r.slot, arc[r.slot]) if x.item == r.item]
-        if len(refs) != 1 or sound_bytes(arc[r.slot], refs[0]) != jp_whole_clip(jp, r, fit)[0]:
+        data = view.get(r.slot, arc[r.slot])
+        refs = [x for x in find_sounds(r.slot, data) if x.item == r.item]
+        if len(refs) != 1 or sound_bytes(data, refs[0]) != jp_whole_clip(jp, r, fit)[0]:
             raise BuildError(f"slot {r.slot} item {r.item}: replacement not applied")
     seq = {sp.slot for sp in plan.sequence_packs}
     code = slot_patches(code_patches)
     for slot in new:
         u, a = us[slot], arc[slot]
+        a = view.get(slot, a)
         if slot in (subtitle_slots or {}):
             subtitle_slots[slot](u, a)
             continue
@@ -209,18 +214,155 @@ def make_patch(sources: list[Path], dst: Path, patch: Path, log=print) -> str | 
     return sha1_file(patch)
 
 
+def _text_check(slot: int, before: bytes, want: bytes):
+    """verify_output check of a text-fixed slot: the output is exactly the fix of the slot's earlier state, no
+    old spelling is left; returns the earlier state for the checks that follow."""
+    from . import textfix as TF
+
+    def check(a: bytes) -> bytes:
+        if a.rstrip(b"\0") != want.rstrip(b"\0") or TF.fixed(slot, before) != want:
+            raise BuildError(f"slot {slot}: text fix mismatch")
+        for f in TF.FIXES:
+            if f.slot == slot and TF.text_blocks(a, f).count(f.word):
+                raise BuildError(f"slot {slot}: old spelling left")
+        return before
+    return check
+
+
+def _check_code_sectors(us: Archive, new: dict, slots) -> None:
+    """Patched code slots must keep their sector count: the game reads a code slot into a buffer
+    sized for the original file (a battle engine one sector longer broke battles in the play tests:
+    no PWS prompt). The title overlay (slot 1, options menu) is exempt: it grows by one sector in
+    vpsub's tested build too, and the RAM after its buffer is unused (TECHNICAL "In-game Subtitles option")."""
+    for slot in sorted(slots):
+        if slot in new and -(-len(new[slot]) // 2048) > -(-len(us[slot]) // 2048):
+            raise BuildError(f"slot {slot}: patched code {len(new[slot])} B needs more sectors than the "
+                             f"original {len(us[slot])} B")
+
+
+def _battle(us: Archive, base: int, blob: bytes, new: dict, plan, sub_slots: dict, slot_code, log,
+            box_filter: bool = True, quips: bool = True, voice_collection: bool = True):
+    """Battle subtitles on the finished archive ``blob``: (new, blob, sub_slots, extra checks, runtime region
+    images, info). Every changed slot gets a check of the change on top of the slot's earlier state.
+    voice_collection: the same lines in the title menu's Voice Collection (slot 1, which must hold the Subtitles
+    option: ``subtitles.vcsub``)."""
+    from .subtitles import battle as bt
+    from .subtitles import options as O
+    from .subtitles import vcsub
+    log("battle subtitles")
+    cur = Archive.from_bytes(blob, base_lba=base)
+    try:
+        bnew, blobs, info = bt.battle_slots(cur, plan.to_json(), box_filter=box_filter, quips=quips)
+    except bt.BattleError as e:
+        raise BuildError(str(e)) from e
+    per, font, vinfo = info["vc_per"], info["font"], None   # battle entries + the Voice Collection only lines
+    if voice_collection:
+        try:
+            bnew[O.OVL_SLOT], vinfo = vcsub.vc_slot(cur[O.OVL_SLOT], per, font)
+        except (vcsub.VcError, O.OptionError, ValueError) as e:
+            raise BuildError(str(e)) from e
+    code = slot_patches(slot_code)
+    sub_slots, extra = dict(sub_slots), {}
+    for slot, data in bnew.items():
+        before = cur[slot]
+        prev = sub_slots.get(slot)
+        if slot == O.OVL_SLOT:
+            def check_vc(u, a, before=before, prev=prev):
+                if prev:
+                    prev(u, before)
+                try:
+                    vcsub.verify_slot(before, a, per, font)
+                except ValueError as e:
+                    raise BuildError(str(e)) from e
+            sub_slots[slot] = check_vc
+            continue
+
+        def earlier(u, slot=slot, before=before, prev=prev):
+            if prev:
+                prev(u, before)
+            elif slot in code and slz.decompress(before) != patched_slot_data(u, code[slot]):
+                raise BuildError(f"slot {slot}: code patch mismatch")
+        if slot == bt.ENGINE_SLOT:
+            def check(u, a, before=before, earlier=earlier, syms=info["syms"]):
+                earlier(u)
+                try:
+                    bt.verify_engine(before, a, blobs, syms)
+                except bt.BattleError as e:
+                    raise BuildError(str(e)) from e
+            sub_slots[slot] = check
+        else:
+            rec = bt.verify_record_slot(info, slot)
+
+            def check_rec(a, rec=rec, before=before):
+                try:
+                    out = rec(b"", a, before)
+                except bt.BattleError as e:
+                    raise BuildError(str(e)) from e
+                if len(out) > len(before) and not any(out[len(before):]):
+                    out = out[:len(before)]         # a grown slot: the added sectors held only the record
+                return out
+            extra[slot] = check_rec
+            if prev:
+                sub_slots[slot] = lambda u, a, earlier=earlier: earlier(u)
+    new = {**new, **bnew}
+    _check_code_sectors(us, new, set(code) | {bt.ENGINE_SLOT})
+    blob = us.build(new, keep_size=True)
+    rb = info["region_bytes"]
+    log(f"battle subtitles: {info['lines']} lines, records in {info['slots']} slots ({len(info['grown'])} grown: "
+        f"{info['grown']}), {info['glyphs']} glyphs, runtime {rb['exe']} B in EXE + {rb['engine']} B in engine "
+        f"regions, engine stream {info['engine_stream']} of {info['engine_slot']} B, vsync_hook "
+        f"{info['vsync_hook']:#x}, state {info['state']:#x}, box filter {'on' if info['box_filter'] else 'off'}, quips {'on' if info['quips'] else 'off'}, "
+        f"{len(bnew)} slots changed")
+    for line in info["report"]:
+        log(f"  {line}")
+    if vinfo:
+        log(f"Voice Collection subtitles: {vinfo['note']}; slot {O.OVL_SLOT} {len(cur[O.OVL_SLOT])} -> "
+            f"{len(bnew[O.OVL_SLOT])} B" + (f"; {vinfo['slots_without_text']} of its slots without a line"
+                                            if vinfo["slots_without_text"] else ""))
+        info["voice_collection"] = {k: v for k, v in vinfo.items() if k != "note"}
+    syms = info["syms"]
+    info = {k: v for k, v in info.items() if k not in ("records", "syms", "report", "per", "vc_per", "font", "trims")}
+    info["copies"] = {str(s): [f"{x:04x}" for x in v] for s, v in info["copies"].items()}
+    return new, blob, sub_slots, extra, (blobs, syms), info
+
+
+def _verify_exe(out: bytes, us_exe: bytes, driver: str, code_patches: bool, battle, options: bool = False) -> None:
+    from .subtitles import battle as bt
+    from .subtitles import options as O
+    want = patch_exe(us_exe, DRIVERS[driver]) if code_patches else us_exe
+    want = O.bake_exe(want) if options else want
+    try:
+        bt.verify_exe(out, want, *battle)
+    except bt.BattleError as e:
+        raise BuildError(str(e)) from e
+
+
 def build_disc(disc: int, us_path: Path | None = None, jp_path: Path | None = None,
                out_dir: Path = Path("build/out"), verify_input: bool = True,
                patch: bool = True, log=print, code_patches: bool = True,
                subtitles: bool = True, driver: str = "wait", fit_clips: bool = True,
-               whole_sectors: int = 15) -> BuildResult:
+               whole_sectors: int = 15, jp_restore=True, battle_subtitles: bool = True,
+               camp_option: bool = True, box_filter: bool = True, turbo: bool = False,
+               battle_quips: bool = True, voice_collection: bool = True, jp_credits: bool = True,
+               text_fixes: bool = True) -> BuildResult:
     """Build one undubbed disc. code_patches=False leaves the boot exe
     and the engine slots 1490/2292 as US (experiment builds only; the release build always applies them).
     subtitles=False leaves out the Spiritual Concentration subtitles (world-map module as US).
     driver: the boot-exe sound driver patch, "wait" (release) or "overlap" (codepatch.DRIVER_OVERLAP,
     trial); fit_clips=False keeps every JP clip as is (no FIT_CLIPS resampling, e.g. slot 1630).
     whole_sectors > 15 (trial): battle voice clips of up to that many sectors are uploaded whole
-    instead of streamed (codepatch.whole_limit_patches)."""
+    instead of streamed (codepatch.whole_limit_patches).
+    jp_restore: the JP restorations (restore.RESTORATIONS): True = all (release default), False = none,
+    or a collection of names. battle_subtitles=False leaves out the battle subtitles (subtitles.battle).
+    turbo=True adds the held-button turbo (vpundub.turbo: L2 + R2); off by default since 2026-12-01 (user).
+    camp_option=False leaves the Subtitles row off the camp menu's Configure page (slot 2184 then stays as the
+    undub's; on by default, as in vpsub c150b5d). box_filter=False drops the battle subtitles' message-window
+    filter (bsub.c BOX_FILTER; needs LLVM, the committed runtime has the filter). battle_quips=False leaves the
+    battle quips (slots 9-1020, subtitles.battle.QUIPS; on by default as in vpsub 4161fae) without subtitles. voice_collection=False leaves the
+    title menu's Voice Collection without the battle lines (subtitles.vcsub; they need the battle subtitles and
+    the Subtitles option). jp_credits=False keeps the US staff roll (disc 2 slot 4795); by default its cast
+    lists the JP voice actors next to the EN ones and the JP voice recording crew is added (credits.layout).
+    text_fixes=False keeps the US spelling "Nifleheim" (textfix.FIXES; on by default, user 2026-12-03)."""
     fit = FIT_CLIPS if fit_clips else frozenset()
     slot_code = SLOT_PATCHES + whole_limit_patches(whole_sectors)
     us_path = Path(us_path or DEFAULT_CUE[("us", disc)])
@@ -242,12 +384,30 @@ def build_disc(disc: int, us_path: Path | None = None, jp_path: Path | None = No
     log("build voice plan")
     plan = build_plan(us, jp)
     new = apply_scene_waits(us, apply_plan(us, jp, plan, fit))
+    credits_info, credits_check = None, {}
+    if jp_credits and disc == 2:
+        from .credits import layout as CL
+        try:
+            new[CL.SLOT], credits_info = CL.patch_pack(new.get(CL.SLOT, us[CL.SLOT]))
+        except CL.CreditsError as e:
+            raise BuildError(str(e)) from e
+        log(f"ending credits with the JP cast: slot {CL.SLOT} {credits_info['bytes'][0]} -> "
+            f"{credits_info['bytes'][1]} B, {credits_info['entries']} entries")
+        voice_items = frozenset(r.item for r in plan.replacements if r.slot == CL.SLOT)
+
+        def check_credits(u, a, voice_items=voice_items):
+            try:
+                CL.verify_slot(u, a, voice_items)
+            except CL.CreditsError as e:
+                raise BuildError(str(e)) from e
+        credits_check = {CL.SLOT: check_credits}
     if code_patches:
         new = apply_slot_patches(lambda s: us[s], new, slot_code)
+        _check_code_sectors(us, new, slot_patches(slot_code))
     else:
         log("code patches disabled (experiment build)")
     blob = us.build(new, keep_size=True)
-    sub_info, sub_slots = None, {}
+    sub_info, sub_slots = None, dict(credits_check)
     if subtitles:
         from .subtitles import patch as sp
         log("Spiritual Concentration subtitles")
@@ -266,10 +426,89 @@ def build_disc(disc: int, us_path: Path | None = None, jp_path: Path | None = No
         except fmvsub.FmvError as e:
             raise BuildError(str(e)) from e
         log(f"FMV subtitles: {sub_info['fmv']['cues']} lines, {sub_info['fmv']['code_bytes']} B code + "
-            f"{sub_info['fmv']['data_bytes']} B data in slot {fmvsub.SLOT}, {sub_info['fmv']['slot_bytes_left']} B left")
-        sub_slots = {sp.MODULE_SLOT: verify_subtitle_slot, fmvsub.SLOT: verify_fmv_slot}
+            f"{sub_info['fmv']['data_bytes']} B data in slot {fmvsub.SLOT} ({sub_info['fmv']['sectors'][0]} -> "
+            f"{sub_info['fmv']['sectors'][1]} sectors), {sub_info['fmv']['ram_bytes_left']} B of RAM left")
+        sub_slots = {**sub_slots, sp.MODULE_SLOT: verify_subtitle_slot, fmvsub.SLOT: verify_fmv_slot}
         new = {**new, sp.MODULE_SLOT: comp, fmvsub.SLOT: fslot}
         blob = us.build(new, keep_size=True)
+    from . import restore
+    try:
+        names = sorted(restore.selection(None if jp_restore is True else jp_restore or ()))
+    except restore.RestoreError as e:
+        raise BuildError(str(e)) from e
+    if names:
+        before = new
+        try:
+            new = {**new, **restore.restored_slots(us, jp, new, names=names)}
+        except restore.RestoreError as e:
+            raise BuildError(str(e)) from e
+        checks_r = restore.verifier(jp, current=before, names=names)
+        log(f"JP restorations {', '.join(names)}: slots {sorted(set(new) - set(before) | set(checks_r))}")
+        sub_slots = {**sub_slots, **checks_r}
+        blob = us.build(new, keep_size=True)
+    text_extra = {}
+    if text_fixes:                      # "Nifleheim" -> "Niflheim" (textfix.FIXES)
+        from . import textfix as TF
+        before_t = {s: new.get(s, us[s]) for s in sorted(TF.slots())}
+        try:
+            fixed = TF.fixed_slots(lambda s: before_t[s])
+        except TF.TextFixError as e:
+            raise BuildError(str(e)) from e
+        new = {**new, **fixed}
+        text_extra = {s: _text_check(s, before_t[s], fixed[s]) for s in fixed}
+        log(f"text fixes: {sum(f.count for f in TF.FIXES)} x Nifleheim -> Niflheim in slots {sorted(fixed)}")
+        blob = us.build(new, keep_size=True)
+    if subtitles:                       # in-game Subtitles option: title Configuration row + EXE options block
+        from .subtitles import options as O
+        before1 = new.get(O.OVL_SLOT, us[O.OVL_SLOT])
+        try:
+            new = {**new, O.OVL_SLOT: O.menu_slot(before1)}
+        except O.OptionError as e:
+            raise BuildError(str(e)) from e
+        log(f"Subtitles option: slot {O.OVL_SLOT} {len(before1)} -> {len(new[O.OVL_SLOT])} B, "
+            f"EXE flag at {O.SUBS_ADDR:#x} = 1")
+
+        def check_opt(u, a, before=before1, prev=sub_slots.get(O.OVL_SLOT)):
+            if prev:
+                prev(u, before)
+            try:
+                O.verify_menu_slot(before, a)
+            except O.OptionError as e:
+                raise BuildError(str(e)) from e
+        sub_slots = {**sub_slots, O.OVL_SLOT: check_opt}
+        if camp_option:                 # camp Configure row (default; --no-camp-option leaves it out)
+            before2 = new.get(O.CAMP_SLOT, us[O.CAMP_SLOT])
+            try:
+                new = {**new, O.CAMP_SLOT: O.camp_slot(before2, new.get(O.CAMP_ENGINE_SLOT, us[O.CAMP_ENGINE_SLOT]))}
+            except O.OptionError as e:
+                raise BuildError(str(e)) from e
+            log(f"Subtitles option, camp Configure page: slot {O.CAMP_SLOT} {len(before2)} -> "
+                f"{len(new[O.CAMP_SLOT])} B")
+
+            def check_camp(u, a, before=before2, prev=sub_slots.get(O.CAMP_SLOT)):
+                if prev:
+                    prev(u, before)
+                try:
+                    O.verify_camp_slot(before, a)
+                except O.OptionError as e:
+                    raise BuildError(str(e)) from e
+            sub_slots = {**sub_slots, O.CAMP_SLOT: check_camp}
+        else:
+            log("Subtitles option, camp Configure page: not added (--no-camp-option)")
+        blob = us.build(new, keep_size=True)
+    battle_rt, extra = None, {}
+    if battle_subtitles:
+        new, blob, sub_slots, extra, battle_rt, binfo = _battle(
+            us, base, blob, new, plan, sub_slots, slot_code if code_patches else (), log, box_filter, battle_quips,
+            voice_collection and subtitles)
+        sub_info = {**(sub_info or {}), "battle": binfo}
+    for slot, check in text_extra.items():  # a later step that changed a fixed slot must undo its change first
+        if new[slot] != fixed[slot]:
+            if slot not in extra:
+                raise BuildError(f"slot {slot}: changed after the text fix without a check")
+            extra[slot] = lambda a, first=extra[slot], then=check: then(first(a))
+        else:
+            extra[slot] = check
     if len(blob) != us.size_sectors * 2048:
         raise BuildError("archive grew beyond the original size (filler tail exhausted)")
     tail_left = len(Archive.from_bytes(blob, base_lba=base).tail) // 2048
@@ -281,11 +520,40 @@ def build_disc(disc: int, us_path: Path | None = None, jp_path: Path | None = No
     us_vol = parse(us_img)
     exe = us_vol.read(EXE_NAME[disc])
     exe = patch_exe(exe, DRIVERS[driver]) if code_patches else exe
+    if subtitles:
+        exe = O.bake_exe(exe)
+    if battle_rt:
+        from .subtitles import battle as bt
+        try:
+            exe = bt.install_exe(exe, *battle_rt)
+        except bt.BattleError as e:
+            raise BuildError(str(e)) from e
+    exe_plain = exe
+    if turbo:
+        from . import turbo as T
+        try:
+            exe = T.install(exe, [(a, len(d)) for a, d in battle_rt[0]] if battle_rt else [])
+        except T.TurboError as e:
+            raise BuildError(str(e)) from e
+        log(f"turbo: {len(T.stub())} B at {T.BASE:#x}, VSync wait path {T.HOOK:#x} hooked (hold L2 + R2)")
     rebuild(us_vol, str(bin_path), {"VALKYRIE.BIN": blob, EXE_NAME[disc]: exe})
     write_cue(bin_path, cue_path)
 
     out_img = DiscImage(bin_path)
-    checks = verify_output(out_img, us, jp, plan, new, log, sub_slots, fit, slot_code)
+    checks = verify_output(out_img, us, jp, plan, new, log, sub_slots, fit, slot_code, extra)
+    out_exe = parse(out_img).read(EXE_NAME[disc])
+    if turbo:
+        try:
+            out_exe = T.strip(out_exe, exe_plain)
+        except T.TurboError as e:
+            raise BuildError(str(e)) from e
+    if battle_rt:
+        _verify_exe(out_exe, us_vol.read(EXE_NAME[disc]), driver, code_patches, battle_rt, subtitles)
+    elif subtitles:
+        want = O.bake_exe(patch_exe(us_vol.read(EXE_NAME[disc]), DRIVERS[driver]) if code_patches
+                          else us_vol.read(EXE_NAME[disc]))
+        if out_exe != want:
+            raise BuildError("EXE: options block missing or other bytes changed")
     if len(out_img) != len(us_img):
         raise BuildError("output image size differs from the US image")
 
@@ -319,6 +587,16 @@ def build_disc(disc: int, us_path: Path | None = None, jp_path: Path | None = No
         "driver": driver if code_patches else None,
         "whole_sectors": whole_sectors if code_patches else None,
         "subtitles": sub_info,
+        "jp_restore": names,
+        "battle_subtitles": battle_subtitles,
+        "subtitle_option": subtitles,
+        "camp_option": bool(subtitles and camp_option),
+        "box_filter": bool(battle_subtitles and box_filter),
+        "battle_quips": bool(battle_subtitles and battle_quips),
+        "voice_collection": bool(battle_subtitles and subtitles and voice_collection),
+        "turbo": turbo,
+        "jp_credits": credits_info,
+        "text_fixes": text_fixes,
         "filler_tail_sectors_left": tail_left,
         "checks": checks,
     }

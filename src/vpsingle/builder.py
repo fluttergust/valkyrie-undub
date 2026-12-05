@@ -60,6 +60,14 @@ def sectors(nbytes: int) -> int:
     return -(-nbytes // vptoc.USER_SIZE)
 
 
+def changed_entries(d1: str, d2: str) -> list[int]:
+    """Archive entries present on both discs with different contents (each needs an override to build)."""
+    t1, _ = vptoc.load(d1)
+    t2, _ = vptoc.load(d2)
+    cls = file_diff.classify(file_diff.file_hashes(d1, t1), file_diff.file_hashes(d2, t2))
+    return sorted(i for i, (c, _) in cls.items() if c == "changed")
+
+
 def plan(d1: str, d2: str, overrides: dict[int, bytes] | None = None):
     """Compute the merged layout. Returns a dict with both TOC variants, the disc 1 entries that are rewritten
     or moved (relayout), and the appended disc 2 files.
@@ -118,6 +126,9 @@ def plan(d1: str, d2: str, overrides: dict[int, bytes] | None = None):
             return e
         if e.index in loc:
             return vptoc.Entry(e.index, *loc[e.index])
+        if e.index in overrides:                    # overridden in place, same sectors as disc 1's copy
+            r = t1.get(e.index)
+            return vptoc.Entry(e.index, r.lba, r.size)
         c, ref = cls[e.index]
         assert c in ("same", "moved")
         r = t1.get(ref)

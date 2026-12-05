@@ -5,6 +5,7 @@ sound driver and battle engine slot 1490. The portrait fix is in tests/test_port
 """
 from __future__ import annotations
 
+import random
 import sys
 import unittest
 from pathlib import Path
@@ -80,6 +81,19 @@ class TestCodePatch(unittest.TestCase):
         out = slz.patch_block(blk, bytes(new))
         self.assertEqual(slz.decompress(out), bytes(new))
         self.assertLess(slz.header(out)[1], slz.header(blk)[1] + 64)
+
+    def test_patch_block_reencodes_changed_span(self):
+        # new bytes that repeat earlier data become back-references, not literals; both types
+        rng = random.Random(7)
+        data = bytes(rng.randrange(256) for _ in range(8192))
+        new = bytearray(data)
+        new[5000:5400] = data[1000:1400]
+        for typ in (1, 2):
+            blk = slz.compress(data, typ)
+            out = slz.patch_block(blk, bytes(new))
+            self.assertEqual(slz.decompress(out), bytes(new))
+            self.assertLess(slz.header(out)[1], slz.header(blk)[1] - 300)   # 400 literals would grow it
+            self.assertEqual(out, slz.patch_block(blk, bytes(new)))         # deterministic
 
     @need("us1")
     @need("us2")

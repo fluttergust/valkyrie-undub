@@ -358,6 +358,15 @@ class TestPatch(unittest.TestCase):
         with self.assertRaises(patch.SubtitleError):
             patch.check_hazards(struct.pack("<2I", lw_v0, use_v0), 0, 8)
         patch.check_hazards(struct.pack("<2I", 0x88820003, 0x98820000), 0, 8)   # lwl/lwr pair allowed
+        j_16 = 0x08000004                       # j 0x10: a load in its delay slot is followed by 0x10
+        patch.check_hazards(struct.pack("<5I", j_16, lw_v0, use_v0, nop, nop), 0, 20)
+        with self.assertRaises(patch.SubtitleError):
+            patch.check_hazards(struct.pack("<5I", j_16, lw_v0, nop, nop, use_v0), 0, 20)
+        with self.assertRaises(patch.SubtitleError):           # b 0x10 (beq zero, zero)
+            patch.check_hazards(struct.pack("<5I", 0x10000003, lw_v0, nop, nop, use_v0), 0, 20)
+        mfc0_v0 = 0x40026000                    # mfc0 v0, $12: a load delay as well
+        with self.assertRaises(patch.SubtitleError):
+            patch.check_hazards(struct.pack("<2I", mfc0_v0, use_v0), 0, 8)
 
     def test_patch_module_and_inject(self):
         mod = bytearray(patch.MODULE_LEN)

@@ -120,9 +120,18 @@ def check_hazards(img: bytes, base: int, end: int) -> None:
     bad = []
     for i in range(n - 1):
         w = code[i]
-        if w >> 26 in LOADS:
+        if w >> 26 in LOADS or (w >> 26 == 0x10 and w >> 21 & 31 == 0):     # loads, mfc0
             rt = w >> 16 & 31
             nxt = code[i + 1]
+            prev = code[i - 1] if i else 0
+            if prev >> 26 == 2 or (prev >> 26 == 4 and prev >> 16 & 0x3FF == 0):   # in the slot of j / b:
+                tgt = ((base & 0xF0000000) | (prev & 0x3FFFFFF) << 2 if prev >> 26 == 2 else
+                       base + 4 * i + 4 * (((prev & 0xFFFF) ^ 0x8000) - 0x8000))    # the target runs next
+                if not base <= tgt < base + 4 * n:
+                    continue
+                nxt = code[(tgt - base) // 4]
+            elif prev >> 26 == 0 and prev & 0x3F in (8, 9) and prev != 0:          # jr / jalr: unknown
+                continue
             if rt and rt in _reads(nxt) and not (nxt >> 26 in (0x22, 0x26) and nxt >> 16 & 31 == rt):
                 bad.append(base + 4 * i)
     if bad:

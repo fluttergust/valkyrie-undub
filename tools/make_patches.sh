@@ -29,7 +29,9 @@ single_us="$out/Valkyrie Profile (USA) (Single Disc).bin"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m vpundub build --disc 1 --disc 2 --out "$out"
 
 # 2. single disc from the two undub discs + vpsingle_undub.xdelta
-PYTHONDONTWRITEBYTECODE=1 python3 src/vpsingle/builder.py "$u1" "$u2" -o "$single"
+#    The ending credits (archive entry 4795) are rebuilt on disc 2 only, so the single disc takes disc 2's copy.
+PYTHONDONTWRITEBYTECODE=1 python3 tools/extract_entry.py "$u2" 4795 "$out/entry4795.bin"
+PYTHONDONTWRITEBYTECODE=1 python3 src/vpsingle/builder.py "$u1" "$u2" --override 4795="$out/entry4795.bin" -o "$single"
 tools/make_xdelta.sh "$single" "$out/vpsingle_undub.xdelta" "$u1" "$u2"
 
 # 3. single disc from the two original US discs + vpsingle_us.xdelta

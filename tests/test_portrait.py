@@ -74,7 +74,7 @@ class TestPortraitPatch(unittest.TestCase):
             self.assertEqual(binf.read_bytes(), _PORTRAIT_TILE_CODE)
 
     def test_portrait_patch_fits(self):
-        p = [p for p in SLOT_PATCHES if p.slot == FIELD_SLOT]
+        p = [p for p in SLOT_PATCHES if p.slot == FIELD_SLOT and p.addr == 0x8004E454]
         self.assertEqual(len(p), 1)
         self.assertEqual(len(p[0].old), 0x8004E550 - 0x8004E454)
         self.assertEqual(len(p[0].new), len(p[0].old))

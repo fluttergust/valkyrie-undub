@@ -58,8 +58,11 @@ hook:
     move    $s0, $a0
     jal     DrawSync                /* the call this hook replaces */
     move    $a0, $zero
+    lui     $t7, 0x8002             /* options block 0x800236C0: Subtitles at +2 (options.py) */
+    lbu     $t7, 0x36C2($t7)
     lw      $t0, 0x34($s1)          /* movie task: archive slot of the STR */
     lbu     $t2, 0x11($s0)          /* env[0].isrgb24 */
+    beqz    $t7, out                /* Subtitles OFF: the movie frame is left alone */
     li      $t1, 0x1300
     bne     $t0, $t1, out
     lui     $t3, 0x800C

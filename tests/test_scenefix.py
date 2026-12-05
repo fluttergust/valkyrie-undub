@@ -31,6 +31,18 @@ class TestPatchScript(unittest.TestCase):
         with self.assertRaises(ValueError):
             patch_script(rec(2, 0x8C6, 220, 1, 0) * 2, [SceneWait(0, 0, 0x8C6, 220, 340, "")])
 
+    def test_flag_word(self):
+        data = rec(2, 0x89A, 60, 0, 0) + rec(2, 0x89A, 60, 1, 0)
+        out = patch_script(data, [SceneWait(0, 0, 0x89A, 60, 200, "", flag=0)])
+        self.assertEqual(out, rec(2, 0x89A, 200, 0, 0) + rec(2, 0x89A, 60, 1, 0))
+
+    def test_lezard_box_covers_the_jp_line(self):
+        """The raised waits are not JP values; each line's box is now at least its JP clip (vptas2 seg 235115)."""
+        w = {x.msg: x for x in SCENE_WAITS}
+        self.assertFalse(w[0x89A].jp)
+        self.assertGreaterEqual(206 - 60 + w[0x89A].new_wait, 336)     # box 206 frames with wait 60, clip 336
+        self.assertNotIn(0x8B3, w)      # Surt, voice 1636: the US box already outlasts the JP line (vptas2 seg 430222)
+
     def test_line_hold(self):
         data = struct.pack("<6H", 300, 411, 2094, 400, 414, 2094) + struct.pack("<3H", 634, 9999, 9999)
         out = patch_script(data, [LineHold(0, 0, 411, 2094, 300, 814)])
@@ -54,9 +66,10 @@ class TestDiscScenes(unittest.TestCase):
         u, n, j = item0(us[1988]), item0(new[1988]), item0(jp[jp_slot])
         self.assertEqual(len(u), len(n))
         for w in SCENE_WAITS:
-            self.assertIn(rec(2, w.msg, w.us_wait, 1, 0), u)
-            self.assertIn(rec(2, w.msg, w.new_wait, 1, 0), n)
-            self.assertIn(rec(2, w.msg, w.new_wait, 1, 0), j)   # the JP release uses these waits
+            self.assertIn(rec(2, w.msg, w.us_wait, w.flag, 0), u)
+            self.assertIn(rec(2, w.msg, w.new_wait, w.flag, 0), n)
+            if w.jp:
+                self.assertIn(rec(2, w.msg, w.new_wait, w.flag, 0), j)   # the JP release uses these waits
         # only the wait words differ
         diff = [i for i in range(len(u)) if u[i] != n[i]]
         self.assertTrue(diff and len(diff) <= 2 * len(SCENE_WAITS))

@@ -210,6 +210,111 @@ SLOT_PATCHES += (
 )
 
 
+# Dialogue window task func_8004bf6c, voice start block 0x8004d7fc-0x8004d877: the original sets the
+# "playing" flags, then stores the driver's answer as the channel; a -1 (no free SPU voice, or a stream
+# flag set) becomes channel 255 and the "voice done" test reads past the 8 channel records and never
+# ends (soft lock: Loki, ch. 8, "Ha ha ha! Such power! Wonderful!" started while the battle-end sounds
+# held every SPU voice; US code and driver). New (src/vpundub/asm/field_voice_retry.s): call first, on
+# -1 change nothing so the block runs again next frame. TECHNICAL.md, "Field voice start retry".
+_FIELD_VOICE_OLD = bytes.fromhex(
+    "ffff42342410a2000008033c25104300380322ae0880013c210824000df22290407f0524020042340880013c2108"
+    "24000df222a00880023c86fd429002000624c01002000880013c2108220008f2248c81f8000c213800000880033c"
+    "86fd639000000000c01803000880013c210823000cf222a04336010800000000")
+_FIELD_VOICE_NEW = bytes.fromhex(
+    "0880023c86fd4290407f0524c09002000880013c2108320008f2248c0200062481f8000c21380000ffff03243800"
+    "43100880013c210832000cf222a00df2239000000000020063340df223a03803228efffb033cffff633424104300"
+    "0008033c2510430043360108380322ae00000000000000000000000000000000")
+FIELD_VOICE_PATCHES: tuple[SlotPatch, ...] = (
+    SlotPatch("dialogue window voice: retry while the driver is busy", FIELD_SLOT, FIELD_BASE, 0x8004D7FC,
+              old=_FIELD_VOICE_OLD, new=_FIELD_VOICE_NEW),
+)
+SLOT_PATCHES += FIELD_VOICE_PATCHES
+
+
+# Battle-end task func_8006bd44, case 2 (0x8006c0dc-0x8006c193): the original waits a fixed 62 frames
+# after starting the music fade-out, then decompresses the victory music over the sequence buffer the
+# battle music still plays from; a late fade (turbo, PSP timing) leaves a channel playing, which reads
+# the new data, leaves the buffer and loops forever in the sequencer interrupt (hang before the last
+# enemy's death animation, US discs too). New (src/vpundub/asm/battle_music_stop.s): stop every music
+# channel (as func_8001a5f8 does) before the load. TECHNICAL.md, "Battle-end music race".
+_BATTLE_MUSIC_OLD = bytes.fromhex(
+    "1000228e0000000002004018ffff4224100022ae1000228e0000000054004014000000000880043ce0c3848cdc63"
+    "000c00000000010042384d004010000000000880043ce0c3848c326a000c212800000880043ce4c3848c8848000c"
+    "01000524213000001900032421380000060023a20880033ca417638c218040000000658c0880043ce0c3848c1864"
+    "000c2128650021300002213800000880053ca417a58c0880043cd8c3848cb048000c0400a52493b0010800000000")
+_BATTLE_MUSIC_NEW = bytes.fromhex(
+    "1000228e0880033c04004018ffff4224100022ae5600401400000000e0c3708cdc63000c21200002510040142128"
+    "0000326a000c543200aedc92000c2000048ee560000c212000025432058ec875000c21200000d892000c2000048e"
+    "0880043ce4c3848c8848000c0100052421200002218040000880033ca417728c19000324060023a20000458e2130"
+    "0000213800001864000c2128450221300002213800000880043cd8c3848cb048000c0400452693b0010800000000")
+BATTLE_MUSIC_PATCHES: tuple[SlotPatch, ...] = (
+    SlotPatch("battle end: stop the battle music before the victory music overwrites it", BATTLE_SLOT,
+              BATTLE_BASE, 0x8006C0DC, old=_BATTLE_MUSIC_OLD, new=_BATTLE_MUSIC_NEW),
+)
+SLOT_PATCHES += BATTLE_MUSIC_PATCHES
+
+
+# Battle engine task 0x80056ae0 (a battle effect's two looping bank sounds 0x23/0x24, faded out over
+# frames, then stopped): it keeps the driver track numbers and never checks them again. With all 8
+# driver tracks busy the driver gives a new voice clip one of those tracks, and the task fades that
+# voice out and stops it (first Loki fight, Arngrim's PWS after Mystina's and Aelia's attacks:
+# "Final Blast!" at ~3 % for 0.9 s; the same on the US disc). New body 0x80056b78-0x80056d0b
+# (src/vpundub/asm/se_handle_check.s): volume and stop calls only while the track still holds the
+# task's own sound (track +0x112c != 0, +0x1130 == 0x23 / 0x24); the frame grows by 8 bytes ($19 and
+# the volume are kept there). TECHNICAL.md, "Stale sound handle".
+_SE_TASK_BODY_OLD = bytes.fromhex(
+    "0c00439200000000050060100100022423006210ff0030322c5b01080000000023000424f2ff0524007f"
+    "3036ffff10322b31010c2130000224000424f4ff0524213000022b31010c100042a201000624ff003132"
+    "21382002110042a20880043ce0c3848c10004592000210241000b0af3169000c1400a0af010006240880"
+    "043ce0c3848c11004592213820021000b0af3169000c1400a0af275b0108000000000880043ce0c3848c"
+    "100045921400428e213800021400a0af03120200ff004630801002000002422400140200031402003169"
+    "000c1000a2af0880043ce0c3848c110045921400428e213800021400a0af03120200ff00463080100200"
+    "0002422400140200031402003169000c1000a2af1400428e0000000040fe42241600401c140042ae0c00"
+    "429200000000010042243c5b01080c0042a20880043ce0c3848c100045925d68000c000000000880043c"
+    "e0c3848c110045925d68000c000000000880023c0cc4428c040043920000000021104300301240a02400"
+    "bf8f2000b28f1c00b18f1800b08f2800bd270800e00300000000")
+_SE_TASK_BODY_CODE = bytes.fromhex(
+    "2800b3af0c004392ff003032250060100100022434006214100013241400428e0000000003120200ff00"
+    "48302c00a8af801002000002422400140200031402001000a2af1400a0af21605302000085913d001104"
+    "13006b26030040102c00a68f3169000c25380002010073261200682af5ff0015000000000c0042921400"
+    "498e0300401040fe29252800201d140049ae0c0042920000000001004224230000100c0042a223000424"
+    "f2ff05242b31010c007f2636100042a224000424f4ff05242b31010c007f2636110042a2100013240100"
+    "02242c00a2af000202241000a2afd9ff00101400a0af21605302000085911500110413006b2603004010"
+    "010073265d68000c000000001200682af6ff0015000000000880023c0cc4428c04004392000000002110"
+    "4300301240a02400bf8f2800b38f2000b28f1c00b18f1800b08f0800e0033000bd270880043ce0c3848c"
+    "0c00a010ffffa8240049080080500800404108002140090121400a01214088003011098d2c11028d2648"
+    "2b010200201100000000251000000800e00300000000")
+_SE_TASK_BODY_NEW = _SE_TASK_BODY_CODE.ljust(len(_SE_TASK_BODY_OLD), b"\0")
+
+SE_HANDLE_PATCHES: tuple[SlotPatch, ...] = (
+    SlotPatch("effect sound task: frame 0x28 -> 0x30", BATTLE_SLOT, BATTLE_BASE, 0x80056AE0,
+              old=_w(0x27BDFFD8), new=_w(0x27BDFFD0)),        # addiu $sp, $sp, -0x28 -> -0x30
+    SlotPatch("effect sound task: touch only its own driver tracks", BATTLE_SLOT, BATTLE_BASE, 0x80056B78,
+              old=_SE_TASK_BODY_OLD, new=_SE_TASK_BODY_NEW),
+)
+SLOT_PATCHES += SE_HANDLE_PATCHES
+
+
+# Battle engine voice file task func_80052a78, task end (state 0x63, 0x80052dc0-0x80052e07): it clears
+# its owner's "current voice task" pointer (character +0x14) without checking that the pointer is still
+# its own. A long JP Great Magic chant that outlasts the start of the character's follow-up line clears
+# the pointer to the new line, and the turn code then waits until that line has sat through both of its
+# 999-frame tag waits (~40 s; Gandar's Shadow Servant; same code in the JP release). New
+# (src/vpundub/asm/voice_owner_check.s): clear it only when it points to this task.
+# TECHNICAL.md, "Voice task owner pointer".
+_VOICE_OWNER_OLD = bytes.fromhex(
+    "1400228e0600238601004224140022ae1400228e200020ae2b10430005004010180020ae4000238e01000224"
+    "10006214000000000c00228e000000000200401000000000140040ac")
+_VOICE_OWNER_NEW = bytes.fromhex(
+    "1400228e0600238601004224140022ae0c00258e180020ae2b10430004004010200020ae4000238e01000224"
+    "100062141400a38c0400a0100000000002007114000000001400a0ac")
+VOICE_OWNER_PATCHES: tuple[SlotPatch, ...] = (
+    SlotPatch("voice task end: clear the owner's voice task pointer only if it is this task", BATTLE_SLOT,
+              BATTLE_BASE, 0x80052DC0, old=_VOICE_OWNER_OLD, new=_VOICE_OWNER_NEW),
+)
+SLOT_PATCHES += VOICE_OWNER_PATCHES
+
+
 class CodePatchError(ValueError):
     pass
 

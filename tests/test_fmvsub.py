@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +70,16 @@ class TestData(unittest.TestCase):
         with self.assertRaises(fmvsub.FmvError):
             fmvsub.build(inked(), [(10, 5, "ab")])
 
+    def test_ram_room(self):
+        """More than RAM_ROOM bytes after the player would overwrite the next heap header (vpsub: hang)."""
+        font = inked()
+        long = [(10 + 20 * n, 20 + 20 * n, "xyz"[n % 3] * 25) for n in range(18)]
+        lay = fmvsub.layout(font, long)[0]
+        with mock.patch.object(fmvsub, "LAYOUT", lay), self.assertRaisesRegex(fmvsub.FmvError, "RAM"):
+            fmvsub.image(font, long)
+        with mock.patch.object(fmvsub, "LAYOUT", fmvsub.layout(font, long[:2])[0]):
+            self.assertLessEqual(len(fmvsub.image(font, long[:2])), fmvsub.RAM_ROOM)
+
     def test_wrong_pack_rejected(self):
         with self.assertRaises(fmvsub.FmvError):
             fmvsub.patch_slot(bytes(fmvsub.SLOT_LEN), b"")
@@ -78,14 +89,15 @@ class TestDisc(unittest.TestCase):
     @need("us1")
     @need("us2")
     def test_slot_patch_and_verify(self):
-        """Both discs: committed code + disc-font data at the assembled addresses, fits the slot slack,
+        """Both discs: committed code + disc-font data at the assembled addresses, fits the RAM room,
         only the hook pair and the appended routine differ, and verify_slot rejects other changes."""
         from vpundub.assets.voice import parse_pack
         for disc in (1, 2):
             us = _us(disc)
             new, info = fmvsub.fmv_slot(us)
-            self.assertEqual(len(new), fmvsub.SLOT_LEN)
-            self.assertEqual((info["code_bytes"], info["data_bytes"], info["slot_bytes_left"]), (512, 404, 16))
+            self.assertEqual(len(new), fmvsub.SLOT_LEN + 2048)      # five cues: one sector past the slack
+            self.assertEqual((info["code_bytes"], info["data_bytes"], info["ram_bytes_left"], info["sectors"]),
+                             (524, 468, 32, [151, 152]))
             fmvsub.verify_slot(us[fmvsub.SLOT], new)
             it = parse_pack(new)[fmvsub.ITEM]
             self.assertEqual(struct.unpack_from("<2I", new, it.offset + fmvsub.SITE),

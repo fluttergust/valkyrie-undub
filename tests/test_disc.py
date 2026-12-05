@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -83,13 +84,15 @@ SYNTH_SHA1 = "873e676223261f78e471a5c62b9bd28cf7dd2834"
 
 
 class _RomTest(unittest.TestCase):
+    """Each class gets its own scratch folder under build/ (classes may run in parallel: tools/unittests.py)."""
     @classmethod
     def setUpClass(cls):
-        TMP.mkdir(parents=True, exist_ok=True)
+        TMP.parent.mkdir(parents=True, exist_ok=True)
+        cls.tmp = Path(tempfile.mkdtemp(dir=TMP.parent, prefix=f".{TMP.name}_{cls.__name__}_"))
 
     @classmethod
     def tearDownClass(cls):
-        shutil.rmtree(TMP, ignore_errors=True)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
 
 
 class TestOriginals(_RomTest):
@@ -113,7 +116,7 @@ class TestRoundTrip(_RomTest):
     """No-change rebuild must be bit-identical to the original pressing."""
 
     def _rt(self, key):
-        out = TMP / f"rt_{key}.bin"
+        out = self.tmp / f"rt_{key}.bin"
         rebuild(parse(DiscImage(ROMS[key])), str(out))
         self.assertEqual(sha1_file(out), SHA1[key])
         out.unlink()
@@ -137,7 +140,7 @@ class TestModifiedRebuild(_RomTest):
         vol = parse(DiscImage(ROMS["us1"]))
         small = bytes(range(256)) * 40000 + b"tail"          # ~10 MB, odd size
         cnf = vol.read("SYSTEM.CNF") + b"\r\n" + b"X" * 3000  # 2 sectors -> must move
-        out = TMP / "mod_us1.bin"
+        out = self.tmp / "mod_us1.bin"
         new = rebuild(vol, str(out), {"VALKYRIE.BIN": small, "SYSTEM.CNF": cnf})
 
         self.assertEqual(new.read("VALKYRIE.BIN"), small)

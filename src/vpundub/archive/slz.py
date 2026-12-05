@@ -289,6 +289,39 @@ def _tokens(data: bytes) -> list[tuple[bool, bytes, int, int]]:
     return toks
 
 
+def _encode_span(new: bytes, start: int, end: int, rle: bool) -> list[tuple[bool, bytes]]:
+    """Tokens producing ``new[start:end]`` after ``new[:start]``: greedy longest back-reference
+    (3..18 bytes, 17 for type 2 where n == 15 means a run; distance 1..0xFFF, overlap allowed,
+    never past ``end``), else a literal. Deterministic: ties keep the nearest match; at most 256 candidates."""
+    out: list[tuple[bool, bytes]] = []
+    max_len = 17 if rle else 18
+    i = start
+    while i < end:
+        lim = min(max_len, end - i)
+        best_len, best_dist = 0, 0
+        if lim >= 3:
+            key, lo, hi = new[i:i + 3], max(0, i - 0xFFF), i + 2
+            for _ in range(256):                    # nearest candidates first (rfind: start <= hi - 3)
+                j = new.rfind(key, lo, hi)
+                if j < 0:
+                    break
+                k = 3
+                while k < lim and new[j + k] == new[i + k]:
+                    k += 1
+                if k > best_len:
+                    best_len, best_dist = k, i - j
+                    if k == lim:
+                        break
+                hi = j + 2
+        if best_len >= 3:
+            out.append((False, bytes([best_dist & 0xFF, ((best_len - 3) << 4) | (best_dist >> 8)])))
+            i += best_len
+        else:
+            out.append((True, new[i:i + 1]))
+            i += 1
+    return out
+
+
 def patch_block(block: bytes, new: bytes) -> bytes:
     """Re-encode a type-1 or type-2 SLZ block so it decompresses to ``new`` (same
     length as the original data), keeping every original token whose output and
@@ -307,13 +340,19 @@ def patch_block(block: bytes, new: bytes) -> bytes:
             changed[i] = 1
     out_toks: list[tuple[bool, bytes]] = []
     o = 0
+    span = -1                       # start of the current run of re-encoded output, -1: none
     for lit, raw, n, dist in _tokens(block):
         src_dirty = dist and any(changed[o - dist:o - dist + n])
         if any(changed[o:o + n]) or src_dirty:
-            out_toks += [(True, new[o + k:o + k + 1]) for k in range(n)]
+            span = o if span < 0 else span
         else:
+            if span >= 0:
+                out_toks += _encode_span(new, span, o, typ == 2)
+                span = -1
             out_toks.append((lit, raw))
         o += n
+    if span >= 0:
+        out_toks += _encode_span(new, span, o, typ == 2)
     body = bytearray()
     for g in range(0, len(out_toks), 8):
         grp = out_toks[g:g + 8]

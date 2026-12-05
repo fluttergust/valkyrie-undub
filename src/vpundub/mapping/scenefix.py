@@ -3,7 +3,7 @@
 Some battle scenes run a small event script stored in their overlay (a pack
 item, SLZ compressed). Its records are 5 little-endian u16 words:
 
-* ``02 <msg> <wait> 01 00``: show message ``msg`` and hold it for ``wait`` frames
+* ``02 <msg> <wait> <f> 00``: type message ``msg`` (``f`` 0 or 1), then hold it for ``wait`` frames
 * ``07 <slot> 00 00 00``:     load archive slot ``slot`` (voice, effect, ...)
 * ``63 ...``:                 end
 
@@ -19,6 +19,14 @@ Japanese release uses for the same records, so the full JP line plays. Code
 is never touched (hand-edited scene code is what made mugi's undub freeze).
 Each patch states the expected US value and must match exactly once, so the
 patch fails loudly on an unexpected input.
+
+A text box stays up for the typing time plus the waits; nothing waits for the
+voice. The JP release types Japanese text about 4x slower (7-8 frames per
+glyph against about 1.8 for English), which is what keeps its boxes up for the
+whole line. Where the US box (US text, US waits) closes well before the JP
+clip ends, the last wait of the line is raised so the box covers the clip;
+these values are not the JP release's (its waits assume its slow typing), so
+they are marked ``jp=False``.
 
 The final battle (overlay slot 1810, items 0 and 1, both discs) times its
 voiced actions with a table of 6-byte records ``<hold> <action> <voice slot>``
@@ -45,6 +53,8 @@ class SceneWait:
     us_wait: int
     new_wait: int
     note: str
+    flag: int = 1       # the record's fourth word
+    jp: bool = True     # new_wait is the value the JP release uses for this record
 
 
 # Ch. 8 Lezard battle (both discs, slot 1988 = scene overlay; the voice is slot
@@ -53,6 +63,9 @@ class SceneWait:
 SCENE_WAITS: tuple[SceneWait, ...] = (
     SceneWait(1988, 0, 0x8C5, 40, 300, "Valkyrie 'For Lucian!...' (voice slot 1536)"),
     SceneWait(1988, 0, 0x8C6, 220, 340, "Valkyrie '...the one I truly cannot forgive...' (voice slot 1536)"),
+    # Ch. 8 Lezard fight opening (test movie vptas2 segment 235115): voice 1627, JP clip 336 frames; the US box
+    # (52 glyphs typed + waits 1/50/60) is up 206 frames, so the line went on 2.2 s after the box closed.
+    SceneWait(1988, 0, 0x89A, 60, 200, "Lezard 'More souls await!' (voice slot 1627)", flag=0, jp=False),
 )
 
 
@@ -85,13 +98,13 @@ LINE_HOLDS: tuple[LineHold, ...] = tuple(
 
 def _old_new(p: SceneWait | LineHold) -> tuple[bytes, bytes]:
     if isinstance(p, SceneWait):
-        return _record(p.msg, p.us_wait), _record(p.msg, p.new_wait)
+        return _record(p.msg, p.us_wait, p.flag), _record(p.msg, p.new_wait, p.flag)
     return (struct.pack("<3H", p.us_hold, p.action, p.voice),
             struct.pack("<3H", p.new_hold, p.action, p.voice))
 
 
-def _record(msg: int, wait: int) -> bytes:
-    return struct.pack("<5H", 2, msg, wait, 1, 0)
+def _record(msg: int, wait: int, flag: int = 1) -> bytes:
+    return struct.pack("<5H", 2, msg, wait, flag, 0)
 
 
 def patch_script(data: bytes, waits) -> bytes:

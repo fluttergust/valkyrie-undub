@@ -179,7 +179,10 @@ class TestOverride(unittest.TestCase):
         self.assertEqual((eb.lba, eb.size), (self.e_big.lba, self.e_big.size + 1))
         self.assertEqual((es.lba, es.size), (self.e_big.lba + self.e_big.size + 1, 2))
         delta = 1 + 2 - self.e_small.size
-        self.assertEqual(self.r["total"], builder.plan(D1, D2)["archive_end"] + builder.POSTGAP + delta)
+        # baseline layout: entries that differ between the discs (e.g. the undub's 4795) keep disc 1's copy
+        t1, _ = vptoc.load(D1)
+        same = {i: vptoc.read_user(D1, t1.get(i).lba, t1.get(i).size) for i in builder.changed_entries(D1, D2)}
+        self.assertEqual(self.r["total"], builder.plan(D1, D2, same)["archive_end"] + builder.POSTGAP + delta)
         assert_contiguous(self, self.tu, self.r["archive_end"])
         t1, _ = vptoc.load(D1)
         e1, eu = t1.get(self.SMALL + 1), self.tu.get(self.SMALL + 1)       # a moved disc 1 file

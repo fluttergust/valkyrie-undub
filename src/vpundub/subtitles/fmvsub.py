@@ -1,11 +1,13 @@
-"""Ending-FMV subtitles (ported from vpsub ``src/vpsub/fmvsub.py`` + ``tools/mkpatch.py``, vpsub 9c46426).
+"""Ending-FMV subtitles (ported from vpsub ``src/vpsub/fmvsub.py`` + ``tools/mkpatch.py``, vpsub 9c46426;
+text and slot growth from vpsub f645ab8 / 6df9be3 / 17ba0f2).
 
 The ending FMV (slot 4864, disc 2; the JP voices are the separate clips 4977-4980 the undub swapped in) is a
 24-bit MDEC movie, so GPU text cannot be drawn on it. ``fmvsub.S`` (hand-written MIPS I, header comment) is
 called from the FMV player's frame swap and composites one outlined line per cue into the finished frame on
 the CPU. It is appended to the FMV player item of pack 4616 (item 3, tag 0x16; copied by field module 2292 to
-0x800BEA00 in a 0x13880-byte heap block, whose last 0x400 bytes are unused), within the slot's sector
-slack, so the disc layout stays the same. The player's ``jal DrawSync; move a0,zero`` at item offset 0xC8C
+0x800BEA00 in a 0x13880-byte heap block, whose last 0x400 bytes are unused: ``RAM_ROOM``, the real limit;
+past it the copy overwrites the next heap header and the game hangs). The pack grows by whole sectors when the
+routine passes the slot's slack (one sector with the five cues; the slots after it move on the disc). The player's ``jal DrawSync; move a0,zero`` at item offset 0xC8C
 becomes ``jal hook; move a0,s0``. See TECHNICAL.md "Ending FMV subtitles".
 
 Like the vision overlay, the build needs no compiler: the assembled code is kept in ``fmvsub.bin`` (``hook``
@@ -37,23 +39,29 @@ COLX, MW = 10, 300      # map: screen x COLX .. COLX + MW - 1 (fmvsub.S)
 INK, DARK = 248, 16
 GAP = "gap"
 
-# (start, end, text) in FMV decoded frames; voice clips (US/JP) in TECHNICAL "Ending FMV subtitles"
+# (start, end, text) in FMV decoded frames; voice clips (US/JP) in TECHNICAL "Ending FMV subtitles".
+# Translation of the Japanese lines: adapted from ValkyrieSleep's post on the GameFAQs Valkyrie Profile board,
+# https://gamefaqs.gamespot.com/boards/199175-valkyrie-profile/81180157/989667954 (vpsub, user, 2026-12-02).
+# Posted: "Loki, your soul is the only one I didn't understand." / "Will I understand you now, do you think...?" /
+# "It'll be alright." / "Right..." / "Together— let's make a new life!"; lines 1, 2 and 5 reworded (user).
 CUES = [
-    (44, 145, "Loki, I never understood what was inside your heart."),     # 4860
-    (187, 265, "I wonder if I'll ever be able to understand you."),        # 4861
-    (280, 303, "I think you already do."),                                 # 4861
-    (458, 505, "Lucian, shall we go?"),                                    # 4863
+    (44, 145, "Loki, your soul was the only one I couldn't understand."),  # 4977 (US 4860), Lenneth
+    (187, 265, "Will I be able to understand you now, I wonder...?"),      # 4978 (US 4861), Lenneth
+    (280, 303, "It'll be alright."),                                       # 4978 (US 4861), Lucian
+    (387, 412, "Right..."),                                                # 4979 (US 4862), Lenneth
+    (458, 505, "Together... let's begin our new life!"),                   # 4980 (US 4863), Lenneth
 ]
 
 SLOT, ITEM, TAG = 4616, 3, 0x16                 # FMV player code item (copied to BASE by module 2292)
 BASE, SIZE = 0x800BEA00, 0x133DC
 SLOT_LEN, DATA_END = 0x4B800, 0x4B45C           # slot bytes (sector padded), end of its pack data
+RAM_ROOM = 0x400        # free bytes after the player in module 2292's malloc(0x13880) block (0x800D1DDC-0x800D21DC)
 SITE = 0xC8C                                    # item offset of `jal DrawSync; move a0,zero` (0x800BF68C)
 ORIG = (0x0C00836B, 0x00002021)
 MOVE_A0_S0 = 0x02002021
 HOOK = BASE + SIZE                              # 0x800D1DDC
 # fmvsub.bin was assembled with the data at these addresses (and strip width WT); tools/subtitle_overlay.py
-LAYOUT = {"WT": 135, "cols": 0x800D1FDC, "bits": 0x800D1FF9, "pages": 0x800D20C4, "fmvend": 0x800D2170}
+LAYOUT = {"WT": 155, "cols": 0x800D1FE8, "bits": 0x800D2007, "pages": 0x800D20F0, "fmvend": 0x800D21BA}
 
 
 class FmvError(RuntimeError):
@@ -175,8 +183,8 @@ def image(font, cues=CUES) -> bytes:
         raise FmvError(f"FMV subtitle data layout {lay} differs from fmvsub.bin's {LAYOUT}: "
                        "run tools/subtitle_overlay.py")
     img = code() + data
-    if len(img) > SLOT_LEN - DATA_END:
-        raise FmvError(f"FMV subtitles: {len(img)} B, the slot has {SLOT_LEN - DATA_END} B free")
+    if len(img) > RAM_ROOM:     # past it the copy overwrites the next heap header (vpsub TECHNICAL test c: hang)
+        raise FmvError(f"FMV subtitles: {len(img)} B, {RAM_ROOM} B free after the player in RAM")
     return img
 
 
@@ -231,9 +239,8 @@ def patch_slot(slot: bytes, overlay: bytes) -> bytes:
     struct.pack_into("<2I", item, SITE, jal(HOOK), MOVE_A0_S0)
     new = build_pack(slot, [bytes(item) + overlay if n == ITEM else slot[i.offset:i.offset + i.size]
                             for n, i in enumerate(items)])
-    if len(new) > SLOT_LEN:
-        raise FmvError("FMV pack grew past its slot")
-    return new + bytes(SLOT_LEN - len(new))
+    n = max(SLOT_LEN, -(-len(new) // 2048) * 2048)     # past the slack: whole sectors more (later slots move)
+    return new + bytes(n - len(new))
 
 
 def fmv_slot(text_archive) -> tuple[bytes, dict]:
@@ -241,9 +248,10 @@ def fmv_slot(text_archive) -> tuple[bytes, dict]:
     from .font import Font, find_font
     font = Font(find_font(text_archive))
     img = image(font)
-    return patch_slot(text_archive[SLOT], img), {
+    slot = patch_slot(text_archive[SLOT], img)
+    return slot, {
         "cues": len(CUES), "code_bytes": len(code()), "data_bytes": len(img) - len(code()),
-        "slot_bytes_left": SLOT_LEN - DATA_END - len(img)}
+        "ram_bytes_left": RAM_ROOM - len(img), "sectors": [SLOT_LEN // 2048, len(slot) // 2048]}
 
 
 def verify_slot(us_data: bytes, out_data: bytes) -> None:
@@ -251,7 +259,8 @@ def verify_slot(us_data: bytes, out_data: bytes) -> None:
     from ..assets.voice import parse_pack
     items, it = _check_pack(us_data)
     new = parse_pack(out_data)
-    if not new or [i.tag for i in new] != [i.tag for i in items] or len(out_data) != SLOT_LEN:
+    if not new or [i.tag for i in new] != [i.tag for i in items] or len(out_data) < SLOT_LEN or len(out_data) % 2048 \
+            or any(out_data[new[-1].offset + new[-1].size:]):
         raise FmvError(f"slot {SLOT}: pack layout changed")
     for n, (a, b) in enumerate(zip(items, new)):
         u, o = us_data[a.offset:a.offset + a.size], out_data[b.offset:b.offset + b.size]

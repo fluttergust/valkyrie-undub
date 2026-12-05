@@ -45,6 +45,9 @@ struct rect { s16 x, y, w, h; };
 #define PKTBASE  (*(u8 *volatile *)0x8004F14C)
 #define PKTOFF   (*(volatile u32 *)0x8004F150)
 #define VCOUNT   (*(volatile u32 *)0x8002D094)
+/* in-game Subtitles option (options.py): byte 2 of the EXE's options block; 0 = OFF. An EXE without the block
+   holds code there (0xBD), so the subtitles show. */
+#define SUBS_ON  (*(volatile u8 *)0x800236C2)
 #define vision_step ((void (*)(void))0x80033FE8)
 /* PsyQ libgpu in the exe (found by their debug-print strings): queued like the game's own transfers */
 #define LoadImage  ((int (*)(const struct rect *, u32 *))0x80021058)
@@ -268,7 +271,7 @@ void hook(void)
     s = STATE;
     if ((u32)s < 0x80000000u || (u32)s >= 0x80200000u)
         return;
-    vid = s[0x260];
+    vid = SUBS_ON ? s[0x260] : 0;                       /* Subtitles OFF: the "no vision" path */
     sub = (s8)s[0x265];
     clip = s[0x264];
     now = VCOUNT;
